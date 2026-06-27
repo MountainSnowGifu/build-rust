@@ -1,0 +1,110 @@
+[config]
+default_to_workspace = false
+
+[env]
+HOST = "0.0.0.0"
+PORT = 8080
+DATABASE_PATH = "./data/app.db"
+JWT_SECRET = "development-secret-change-me"
+JWT_TOKEN_TTL_SECONDS = "3600"
+
+[tasks.set-env.env]
+DATABASE_URL = "sqlite://${DATABASE_PATH}"
+JAEGER_HOST = "localhost"
+JAEGER_PORT = 6831
+
+
+[tasks.before-build]
+run_task = [
+    { name = [
+        "migrate",
+    ] },
+]
+
+[tasks.run]
+extend = "set-env"
+dependencies = ["before-build"]
+command = "cargo"
+args = ["run", "${@}"]
+
+[tasks.build]
+extend = "set-env"
+dependencies = ["before-build"]
+command = "cargo"
+args = ["build", "${@}"]
+
+[tasks.check]
+extend = "set-env"
+dependencies = ["before-build"]
+command = "cargo"
+args = ["check"]
+
+
+### Development
+
+[tasks.watch]
+extend = "set-env"
+dependencies = ["before-build"]
+run_task = [{ name = ["fmt", "clippy", "test"] }]
+watch = true
+
+[tasks.fmt]
+extend = "set-env"
+command = "cargo"
+args = ["fmt", "--all", "${@}"]
+
+[tasks.clippy]
+extend = "set-env"
+command = "cargo"
+args = ["clippy", "--all", "--all-targets", "${@}"]
+
+[tasks.test]
+extend = "set-env"
+install_crate = { crate_name = "cargo-nextest", binary = "cargo", test_arg = [
+  "nextest", "--help",
+] }
+command = "cargo"
+args = [
+  "nextest", "run", "--workspace",
+  "--status-level", "all", "--test-threads=1",
+]
+
+[tasks.clippy-ci]
+extend = "set-env"
+dependencies = ["before-build"]
+command = "cargo"
+args = ["clippy", "--", "--no-deps", "-Dwarnings"]
+
+[tasks.test-ci]
+dependencies = ["before-build"]
+run_task = "test"
+
+
+### Migration
+
+[tasks.migrate]
+extend = "set-env"
+install_crate = { crate_name = "sqlx-cli", binary = "sqlx", test_arg = "--help", version = "0.7.3" }
+command = "sqlx"
+args = ["migrate", "run", "--source", "adapter/migrations"]
+
+[tasks.sqlx]
+extend = "set-env"
+install_crate = { crate_name = "sqlx-cli", binary = "sqlx", test_arg = "--help", version = "0.7.3" }
+command = "sqlx"
+args = ["${@}", "--source", "adapter/migrations"]
+
+
+[tasks.create-hash]
+script_runner = "@rust"
+script = '''
+//! ```cargo
+//! [dependencies]
+//! bcrypt = "0.15.1"
+//! ```
+fn main() {
+    let password = &std::env::args().collect::<Vec<String>>()[1];
+    let hashed = bcrypt::hash(password, bcrypt::DEFAULT_COST).unwrap();
+    println!("{}", hashed);
+}
+'''

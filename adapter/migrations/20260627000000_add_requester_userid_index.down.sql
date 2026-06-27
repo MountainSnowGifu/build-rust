@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_design_requests_requester_user_id;
