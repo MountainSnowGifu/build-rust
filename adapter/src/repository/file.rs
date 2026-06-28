@@ -20,7 +20,11 @@ impl FileRepository for FileRepositoryImpl {
 
         let file_id = FileId::new();
         let size_bytes = data.len() as i64;
-        let storage_key = format!("data/files/{file_id}_{file_name}");
+        let safe_name = std::path::Path::new(&file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let storage_key = format!("data/files/{file_id}_{safe_name}");
 
         self.save(storage_key.clone(), data).await?;
 

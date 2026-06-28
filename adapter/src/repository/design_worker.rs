@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use derive_new::new;
 
 use crate::database::ConnectionPool;
 use crate::database::model::design_worker::DesignWorkerRow;
-use kernel::model::design_worker::{DesignWorker, DesignWorkerId};
+use kernel::model::design_worker::DesignWorker;
 use kernel::repository::design_worker::DesignWorkerRepository;
 use shared::error::{AppError, AppResult};
 
@@ -35,57 +37,30 @@ impl DesignWorkerRepository for DesignWorkerRepositoryImpl {
         .await
         .map_err(AppError::SpecificOperationError)?;
 
-        let mut design_workers = Vec::with_capacity(rows.len());
-        for row in rows {
-            let skills = self.find_skills(&row.user_id).await?;
-            design_workers.push(row.into_design_worker(skills)?);
+        if rows.is_empty() {
+            return Ok(vec![]);
         }
 
-        Ok(design_workers)
-    }
-
-    /// 担当中リクエスト数をデクリメントする (Critical 1)
-    async fn decrement_assigned_count(&self, worker_id: DesignWorkerId) -> AppResult<()> {
-        let user_id = worker_id.into_inner();
-        sqlx::query!(
-            r#"UPDATE design_workers SET assigned_request_count = assigned_request_count - 1 WHERE user_id = ?"#,
-            user_id
-        )
-        .execute(self.db.inner_ref())
-        .await
-        .map_err(AppError::SpecificOperationError)?;
-        Ok(())
-    }
-
-    /// 担当中リクエスト数をインクリメントする (Critical 1)
-    async fn increment_assigned_count(&self, worker_id: DesignWorkerId) -> AppResult<()> {
-        let user_id = worker_id.into_inner();
-        sqlx::query!(
-            r#"UPDATE design_workers SET assigned_request_count = assigned_request_count + 1 WHERE user_id = ?"#,
-            user_id
-        )
-        .execute(self.db.inner_ref())
-        .await
-        .map_err(AppError::SpecificOperationError)?;
-        Ok(())
-    }
-}
-
-impl DesignWorkerRepositoryImpl {
-    async fn find_skills(&self, user_id: &str) -> AppResult<Vec<String>> {
-        let skills = sqlx::query_scalar!(
-            r#"
-                SELECT skill
-                FROM design_worker_skills
-                WHERE user_id = ?
-                ORDER BY skill ASC
-            "#,
-            user_id
+        // 全スキルを1クエリで取得し Rust 側でグルーピングして N+1 を回避する
+        let skill_rows = sqlx::query!(
+            r#"SELECT user_id, skill FROM design_worker_skills ORDER BY user_id, skill ASC"#
         )
         .fetch_all(self.db.inner_ref())
         .await
         .map_err(AppError::SpecificOperationError)?;
 
-        Ok(skills)
+        let mut skills_map: HashMap<String, Vec<String>> = HashMap::new();
+        for r in skill_rows {
+            skills_map.entry(r.user_id).or_default().push(r.skill);
+        }
+
+        rows.into_iter()
+            .map(|row| {
+                let skills = skills_map.remove(&row.user_id).unwrap_or_default();
+                row.into_design_worker(skills)
+            })
+            .collect()
     }
+
 }
+

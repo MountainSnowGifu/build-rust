@@ -3,6 +3,7 @@ use garde::Validate;
 use registry::AppRegistry;
 
 use crate::error::ApiResult;
+use crate::extractor::AuthorizedUser;
 use crate::model::auth::{LoginRequest, LoginResponse};
 
 /// ログインする
@@ -18,7 +19,10 @@ pub async fn login(
 }
 
 /// ログアウトする
-pub async fn logout(State(registry): State<AppRegistry>) -> ApiResult<StatusCode> {
+pub async fn logout(
+    AuthorizedUser(_user): AuthorizedUser,
+    State(registry): State<AppRegistry>,
+) -> ApiResult<StatusCode> {
     registry.auth_usecase().logout().await?;
 
     Ok(StatusCode::NO_CONTENT)

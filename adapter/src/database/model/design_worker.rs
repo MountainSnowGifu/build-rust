@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use kernel::model::design_request::value_object::{Department, EmployeeId, PersonName};
-use kernel::model::design_worker::{DesignWorker, DesignWorkerId, WorkerAvailability};
+use kernel::model::design_worker::{DesignWorker, DesignWorkerId, DesignWorkerRole, WorkerAvailability};
 use shared::error::{AppError, AppResult};
 
 #[derive(sqlx::FromRow)]
@@ -30,6 +30,8 @@ impl DesignWorkerRow {
         } = self;
 
         let availability = WorkerAvailability::from_str(&availability)
+            .map_err(|e| AppError::ConversionEntityError(e.to_string()))?;
+        let role = DesignWorkerRole::from_str(&role)
             .map_err(|e| AppError::ConversionEntityError(e.to_string()))?;
 
         Ok(DesignWorker {

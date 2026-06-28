@@ -45,7 +45,6 @@ impl AppRegistryImpl {
         let auth_repository = Arc::new(AuthRepositoryImpl::new(pool.clone()));
         let design_request_usecase = Arc::new(DesignRequestUseCase::new(
             design_request_repository.clone(),
-            design_worker_repository.clone(),
             file_repository.clone(),
         ));
         let file_usecase = Arc::new(FileUseCase::new(file_repository.clone()));

@@ -13,6 +13,8 @@ pub struct CreateDesignRequest {
 pub struct UpdateAssignee {
     pub design_request_id: DesignRequestId,
     pub assignee_user_id: DesignWorkerId,
+    /// 現在の担当者。リポジトリ内でカウント更新をアトミックに行うために渡す。
+    pub previous_assignee_user_id: Option<DesignWorkerId>,
 }
 
 pub struct UpdateWork {

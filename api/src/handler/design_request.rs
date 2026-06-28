@@ -10,6 +10,8 @@ use kernel::model::{
     design_request::command::{DeleteDeliverable, UploadDeliverable},
     id::{DeliverableId, DesignRequestId},
 };
+
+const MAX_FILE_SIZE_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use registry::AppRegistry;
 use shared::error::AppError;
@@ -41,6 +43,7 @@ pub async fn register_design_request(
 
 /// 設計依頼の一覧を取得する
 pub async fn list_design_requests(
+    AuthorizedUser(_user): AuthorizedUser,
     State(registry): State<AppRegistry>,
 ) -> ApiResult<Json<DesignRequestsResponse>> {
     let items = registry
@@ -106,6 +109,7 @@ pub async fn update_work(
 
 /// 設計依頼を取得する
 pub async fn show_design_request(
+    AuthorizedUser(_user): AuthorizedUser,
     Path(design_request_id): Path<DesignRequestId>,
     State(registry): State<AppRegistry>,
 ) -> ApiResult<Json<DesignRequestResponse>> {
@@ -119,6 +123,7 @@ pub async fn show_design_request(
 
 /// 設計依頼の添付ファイルをダウンロードする
 pub async fn download_attachment(
+    AuthorizedUser(_user): AuthorizedUser,
     Path((design_request_id, file_id)): Path<(DesignRequestId, String)>,
     State(registry): State<AppRegistry>,
 ) -> ApiResult<Response> {
@@ -138,6 +143,7 @@ pub async fn download_attachment(
 
 /// 設計依頼の成果物をダウンロードする
 pub async fn download_deliverable(
+    AuthorizedUser(_user): AuthorizedUser,
     Path((design_request_id, deliverable_id)): Path<(DesignRequestId, DeliverableId)>,
     State(registry): State<AppRegistry>,
 ) -> ApiResult<Response> {
@@ -234,6 +240,13 @@ pub async fn upload_deliverable(
         .await
         .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?
         .to_vec();
+
+    if data.len() > MAX_FILE_SIZE_BYTES {
+        return Err(AppError::UnprocessableEntity(
+            "file size exceeds 10 MB limit".into(),
+        )
+        .into());
+    }
 
     let deliverable = registry
         .design_request_usecase()

@@ -40,7 +40,7 @@ impl From<DesignWorker> for DesignWorkerResponse {
             employee_id: employee_id.into_inner(),
             name: name.into_inner(),
             department: department.into_inner(),
-            role,
+            role: role.to_string(),
             active,
             availability: availability.to_string(),
             assigned_request_count,

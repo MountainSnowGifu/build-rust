@@ -11,6 +11,8 @@ use crate::error::ApiResult;
 use crate::extractor::AuthorizedUser;
 use crate::model::file::FileResponse;
 
+const MAX_FILE_SIZE_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+
 /// ファイルをアップロードする
 pub async fn upload_file(
     AuthorizedUser(_user): AuthorizedUser,
@@ -41,6 +43,13 @@ pub async fn upload_file(
         .await
         .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?
         .to_vec();
+
+    if data.len() > MAX_FILE_SIZE_BYTES {
+        return Err(AppError::UnprocessableEntity(
+            "file size exceeds 10 MB limit".into(),
+        )
+        .into());
+    }
 
     let file = registry
         .file_usecase()

@@ -54,10 +54,10 @@ pub struct DesignRequest {
     pub id: DesignRequestId,
     pub requester: Requester,
     pub design: Design,
-    pub attachments: Vec<Attachment>,
-    pub deliverables: Vec<Deliverable>,
+    // 子コレクションは pub にしない — 追加・削除はドメインメソッド経由で行う
+    attachments: Vec<Attachment>,
+    deliverables: Vec<Deliverable>,
     pub metadata: Metadata,
-    // ドメインが管理する状態フィールドは private にして getter 経由でアクセスする
     assignee_user_id: Option<DesignWorkerId>,
     status: DesignRequestStatus,
     cancel_reason: Option<String>,
@@ -94,6 +94,14 @@ impl DesignRequest {
 
     // ---- getters ----
 
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    pub fn deliverables(&self) -> &[Deliverable] {
+        &self.deliverables
+    }
+
     pub fn status(&self) -> DesignRequestStatus {
         self.status
     }
@@ -112,17 +120,27 @@ impl DesignRequest {
 
     // ---- ドメインメソッド ----
 
-    /// 設計依頼をキャンセルする。すでにキャンセル済みの場合はエラーを返す。
-    pub fn cancel(&self) -> AppResult<CancelInfo> {
+    /// 成果物を集約ルート経由で追加する。
+    pub fn add_deliverable(&mut self, deliverable: Deliverable) {
+        self.deliverables.push(deliverable);
+    }
+
+    /// 設計依頼をキャンセルする。集約の状態を直接更新し、キャンセル情報を返す。
+    pub fn cancel(&mut self, reason: String) -> AppResult<CancelInfo> {
         if self.status == DesignRequestStatus::Cancelled {
             return Err(AppError::UnprocessableEntity(
                 "design request has already been cancelled".into(),
             ));
         }
+        let cancelled_at = Utc::now();
+        self.cancel_reason = Some(reason.clone());
+        self.cancelled_at = Some(cancelled_at);
+        self.status = DesignRequestStatus::Cancelled;
         Ok(CancelInfo {
             design_request_id: self.id,
+            cancel_reason: reason,
             status: DesignRequestStatus::Cancelled,
-            cancelled_at: Utc::now(),
+            cancelled_at,
         })
     }
 
@@ -202,14 +220,15 @@ pub struct WorkStatus {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CancelInfo {
     pub design_request_id: DesignRequestId,
+    pub cancel_reason: String,
     pub status: DesignRequestStatus,
     pub cancelled_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Deliverable {
     pub id: DeliverableId,
     pub design_request_id: DesignRequestId,
@@ -225,4 +244,10 @@ pub struct Deliverable {
 pub struct DeliverableUploader {
     pub user_id: DesignWorkerId,
     pub name: PersonName,
+}
+
+impl DeliverableUploader {
+    pub fn into_name(self) -> PersonName {
+        self.name
+    }
 }

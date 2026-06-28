@@ -1,14 +1,14 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use shared::error::AppResult;
 
 use crate::model::{
     design_request::{
-        AttachmentContent, Deliverable, DesignRequest, DesignRequestStatus, WorkStatus,
+        AttachmentContent, CancelInfo, Deliverable, DesignRequest, WorkStatus,
         command::{
             CreateDesignRequest, DeleteDeliverable, SaveDeliverable, UpdateAssignee, UpdateWork,
         },
     },
+    design_worker::DesignWorkerId,
     id::{DeliverableId, DesignRequestId, FileId, UserId},
 };
 
@@ -34,16 +34,18 @@ pub trait DesignRequestRepository: Send + Sync {
     async fn save_deliverable(&self, event: SaveDeliverable) -> AppResult<Deliverable>;
     /// 成果物を DB から削除し、ファイルの storage_key を返す。ファイル削除はアプリケーション層の責務。
     async fn delete_deliverable(&self, event: DeleteDeliverable) -> AppResult<Option<String>>;
-    /// キャンセル情報を DB に保存する。ドメインロジックはアプリケーション層の責務。
+    /// キャンセル情報を保存し、assignee_to_decrement が Some なら担当者カウントを同一 TX で減算する。
     async fn save_cancel(
         &self,
-        design_request_id: DesignRequestId,
-        reason: String,
-        status: DesignRequestStatus,
-        cancelled_at: DateTime<Utc>,
+        cancel_info: CancelInfo,
+        assignee_to_decrement: Option<DesignWorkerId>,
     ) -> AppResult<()>;
-    /// 設計依頼を DB から削除する。削除可能性検証はアプリケーション層の責務。
-    async fn delete(&self, design_request_id: DesignRequestId) -> AppResult<()>;
+    /// 設計依頼を削除し、assignee_to_decrement が Some なら担当者カウントを同一 TX で減算する。
+    async fn delete(
+        &self,
+        design_request_id: DesignRequestId,
+        assignee_to_decrement: Option<DesignWorkerId>,
+    ) -> AppResult<()>;
     async fn download_attachment(
         &self,
         design_request_id: DesignRequestId,

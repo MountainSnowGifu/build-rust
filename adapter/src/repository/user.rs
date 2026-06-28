@@ -129,7 +129,7 @@ impl UserRepository for UserRepositoryImpl {
         // 新しいパスワードのハッシュに置き換える
         let new_password_hash = super::password::hash(&event.new_password)?;
         let user_id_value = SqliteUuid(event.user_id.raw());
-        sqlx::query!(
+        let res = sqlx::query!(
             r#"
                 UPDATE users SET password_hash = ? WHERE user_id = ?;
             "#,
@@ -139,6 +139,9 @@ impl UserRepository for UserRepositoryImpl {
         .execute(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
+        if res.rows_affected() < 1 {
+            return Err(AppError::EntityNotFound("Specified user not found".into()));
+        }
         tx.commit().await.map_err(AppError::TransactionError)?;
         Ok(())
     }
@@ -146,20 +149,29 @@ impl UserRepository for UserRepositoryImpl {
     async fn update_role(&self, event: UpdateUserRole) -> AppResult<()> {
         let role_name = event.role.as_ref();
         let user_id_value = SqliteUuid(event.user_id.raw());
+
+        // サブクエリで NULL が返った場合に NOT NULL 制約違反で 500 になるのを防ぐため
+        // role_id を先に取得し、存在しなければ EntityNotFound を返す
+        let role_id: Option<String> = sqlx::query_scalar!(
+            r#"SELECT role_id FROM roles WHERE name = ?"#,
+            role_name
+        )
+        .fetch_optional(self.db.inner_ref())
+        .await
+        .map_err(AppError::SpecificOperationError)?;
+
+        let role_id =
+            role_id.ok_or_else(|| AppError::EntityNotFound("specified role not found".into()))?;
+
         let res = sqlx::query!(
-            r#"
-                UPDATE users
-                SET role_id = (
-                   SELECT role_id FROM roles WHERE name = ?
-                )
-                WHERE user_id = ?
-            "#,
-            role_name,
+            r#"UPDATE users SET role_id = ? WHERE user_id = ?"#,
+            role_id,
             user_id_value
         )
         .execute(self.db.inner_ref())
         .await
         .map_err(AppError::SpecificOperationError)?;
+
         if res.rows_affected() < 1 {
             return Err(AppError::EntityNotFound("Specified user not found".into()));
         }

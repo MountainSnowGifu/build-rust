@@ -13,14 +13,12 @@ use kernel::model::{
     id::{DeliverableId, DesignRequestId, FileId, UserId},
 };
 use kernel::repository::design_request::DesignRequestRepository;
-use kernel::repository::design_worker::DesignWorkerRepository;
 use kernel::repository::file::FileRepository;
 use shared::error::{AppError, AppResult};
 
 #[derive(new)]
 pub struct DesignRequestUseCase {
     design_request_repository: Arc<dyn DesignRequestRepository>,
-    design_worker_repository: Arc<dyn DesignWorkerRepository>,
     file_repository: Arc<dyn FileRepository>,
 }
 
@@ -53,9 +51,8 @@ impl DesignRequestUseCase {
             .ok_or(AppError::EntityNotFound("not found".into()))
     }
 
-    /// 設計依頼の担当者を割り当てる (Critical 1: カウント更新はここで行う)
+    /// 設計依頼の担当者を割り当てる
     pub async fn assign(&self, event: UpdateAssignee) -> AppResult<()> {
-        // 現在の担当者を取得するために find_by_id を先に呼ぶ
         let design_request = self
             .design_request_repository
             .find_by_id(event.design_request_id)
@@ -65,61 +62,25 @@ impl DesignRequestUseCase {
             ))?;
 
         let previous_assignee = design_request.assignee_user_id().cloned();
-        let new_assignee_id = event.assignee_user_id.clone();
 
-        // DB 更新 (Critical 2: リポジトリはDB操作のみ)
+        // previous_assignee_user_id を含めてリポジトリへ渡し、
+        // カウント更新も含めた3操作を単一トランザクションで完結させる
         self.design_request_repository
-            .update_assignee(event)
+            .update_assignee(UpdateAssignee {
+                previous_assignee_user_id: previous_assignee,
+                ..event
+            })
             .await?;
-
-        // 担当者カウントを更新 (Critical 1: 集約境界をまたぐ更新はアプリ層で)
-        if previous_assignee.as_ref() != Some(&new_assignee_id) {
-            if let Some(prev) = previous_assignee {
-                self.design_worker_repository
-                    .decrement_assigned_count(prev)
-                    .await?;
-            }
-            self.design_worker_repository
-                .increment_assigned_count(new_assignee_id)
-                .await?;
-        }
 
         Ok(())
     }
 
-    /// 設計依頼の進捗・作業内容を更新する (Critical 1: Completed への遷移時にカウント更新)
+    /// 設計依頼の進捗・作業内容を更新する。Completed への遷移時のカウント減算はリポジトリが担う。
     pub async fn update_work(&self, event: UpdateWork) -> AppResult<WorkStatus> {
-        // 現在の状態を取得
-        let design_request = self
-            .design_request_repository
-            .find_by_id(event.design_request_id)
-            .await?
-            .ok_or(AppError::EntityNotFound(
-                "specified design request not found".into(),
-            ))?;
-
-        let prev_status = design_request.status();
-        let assignee = design_request.assignee_user_id().cloned();
-        let new_status = event.status;
-
-        let work_status = self.design_request_repository.update_work(event).await?;
-
-        // Completed への遷移時に担当者カウントをデクリメント (Critical 1)
-        let became_completed = new_status == DesignRequestStatus::Completed
-            && prev_status != DesignRequestStatus::Completed;
-        if became_completed {
-            if let Some(assignee_id) = assignee {
-                self.design_worker_repository
-                    .decrement_assigned_count(assignee_id)
-                    .await?;
-            }
-        }
-
-        Ok(work_status)
+        self.design_request_repository.update_work(event).await
     }
 
-    /// 設計依頼に成果物をアップロードする
-    /// (Critical 2: ドメインロジックをアプリ層へ, High 5: ファイルI/Oを FileRepository へ)
+    /// 設計依頼に成果物をアップロードする。DB 保存失敗時はファイルを補償削除する。
     pub async fn upload_deliverable(&self, event: UploadDeliverable) -> AppResult<Deliverable> {
         let UploadDeliverable {
             design_request_id,
@@ -128,7 +89,7 @@ impl DesignRequestUseCase {
             data,
         } = event;
 
-        // ドメインロジック: 担当者を確認 (Critical 2)
+        // ドメインロジック: 担当者を確認
         let design_request = self
             .design_request_repository
             .find_by_id(design_request_id)
@@ -138,17 +99,19 @@ impl DesignRequestUseCase {
             ))?;
         let assignee_user_id = design_request.ensure_assignee_for_upload()?;
 
-        // ファイル保存 (High 5: FileRepository 経由)
+        // ファイル保存
         let deliverable_id = kernel::model::id::DeliverableId::new();
         let size_bytes = data.len() as i64;
-        let storage_key = format!("data/deliverables/{deliverable_id}_{file_name}");
+        let safe_name = std::path::Path::new(&file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let storage_key = format!("data/deliverables/{deliverable_id}_{safe_name}");
 
-        self.file_repository
-            .save(storage_key.clone(), data)
-            .await?;
+        self.file_repository.save(storage_key.clone(), data).await?;
 
-        // DB 保存
-        let deliverable = self
+        // DB 保存 — 失敗したらファイルを補償削除してエラーを返す
+        match self
             .design_request_repository
             .save_deliverable(SaveDeliverable {
                 deliverable_id,
@@ -156,12 +119,17 @@ impl DesignRequestUseCase {
                 file_name,
                 content_type,
                 size_bytes,
-                storage_key,
+                storage_key: storage_key.clone(),
                 assignee_user_id,
             })
-            .await?;
-
-        Ok(deliverable)
+            .await
+        {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                let _ = self.file_repository.delete(storage_key).await;
+                Err(e)
+            }
+        }
     }
 
     /// 設計依頼の成果物を削除する (High 5: ファイル削除を FileRepository 経由に)
@@ -180,16 +148,15 @@ impl DesignRequestUseCase {
         Ok(())
     }
 
-    /// 設計依頼をキャンセルする
-    /// (Critical 2: ドメインロジックをアプリ層へ, Critical 1: カウント更新もアプリ層で)
+    /// 設計依頼をキャンセルする。集約のドメインメソッドで状態遷移を検証し、
+    /// リポジトリへカウント減算も含めて一括委譲する。
     pub async fn cancel(&self, event: CancelDesignRequest) -> AppResult<CancelInfo> {
         let CancelDesignRequest {
             design_request_id,
             reason,
         } = event;
 
-        // ドメインロジック (Critical 2)
-        let design_request = self
+        let mut design_request = self
             .design_request_repository
             .find_by_id(design_request_id)
             .await?
@@ -197,35 +164,25 @@ impl DesignRequestUseCase {
                 "specified design request not found".into(),
             ))?;
 
-        let cancel_info = design_request.cancel()?;
+        // Completed 済みはカウントが既にデクリメント済みのため減算対象外
+        let assignee_to_decrement = if design_request.status() != DesignRequestStatus::Completed {
+            design_request.assignee_user_id().cloned()
+        } else {
+            None
+        };
 
-        // DB 保存
+        let cancel_info = design_request.cancel(reason)?;
+
         self.design_request_repository
-            .save_cancel(
-                design_request_id,
-                reason,
-                cancel_info.status,
-                cancel_info.cancelled_at,
-            )
+            .save_cancel(cancel_info.clone(), assignee_to_decrement)
             .await?;
-
-        // Completed 以外からキャンセルの場合、担当者カウントをデクリメント (Critical 1)
-        // Completed 状態への遷移時に update_work が既にカウントをデクリメントしているため、
-        // Completed からキャンセルする場合は二重デクリメントを防ぐためスキップする。
-        if design_request.status() != DesignRequestStatus::Completed {
-            if let Some(assignee_id) = design_request.assignee_user_id().cloned() {
-                self.design_worker_repository
-                    .decrement_assigned_count(assignee_id)
-                    .await?;
-            }
-        }
 
         Ok(cancel_info)
     }
 
-    /// 設計依頼を削除する (Critical 2: ドメインロジックをアプリ層へ, Critical 1: カウント更新も)
+    /// 設計依頼を削除する。削除可能性はドメインメソッドで検証し、
+    /// カウント減算はリポジトリの delete トランザクション内で行う。
     pub async fn delete(&self, design_request_id: DesignRequestId) -> AppResult<()> {
-        // ドメインロジック: 削除可能性を検証 (Critical 2)
         let design_request = self
             .design_request_repository
             .find_by_id(design_request_id)
@@ -236,21 +193,11 @@ impl DesignRequestUseCase {
 
         design_request.ensure_deletable()?;
 
-        let assignee = design_request.assignee_user_id().cloned();
+        let assignee_to_decrement = design_request.assignee_user_id().cloned();
 
-        // DB 削除
         self.design_request_repository
-            .delete(design_request_id)
-            .await?;
-
-        // 担当者カウントをデクリメント (Critical 1)
-        if let Some(assignee_id) = assignee {
-            self.design_worker_repository
-                .decrement_assigned_count(assignee_id)
-                .await?;
-        }
-
-        Ok(())
+            .delete(design_request_id, assignee_to_decrement)
+            .await
     }
 
     /// 設計依頼の添付ファイルをダウンロードする (Medium 9: file_id を FileId 型に変換)

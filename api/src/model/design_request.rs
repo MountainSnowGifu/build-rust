@@ -84,8 +84,6 @@ pub struct AttachmentRequest {
 pub struct MetadataRequest {
     #[garde(length(min = 1))]
     pub source: String,
-    #[garde(skip)]
-    pub submitted_at: DateTime<Utc>,
     #[garde(length(min = 1))]
     pub locale: String,
     #[garde(length(min = 1))]
@@ -209,6 +207,7 @@ impl TryFrom<UpdateAssigneeRequestWithId> for UpdateAssignee {
         Ok(Self {
             design_request_id,
             assignee_user_id: DesignWorkerId::new(assignee_user_id)?,
+            previous_assignee_user_id: None, // application 層で find_by_id 後に設定される
         })
     }
 }
@@ -324,15 +323,10 @@ impl From<Deliverable> for DeliverableResponse {
 
 impl From<MetadataRequest> for Metadata {
     fn from(value: MetadataRequest) -> Self {
-        let MetadataRequest {
-            source,
-            submitted_at,
-            locale,
-            time_zone,
-        } = value;
+        let MetadataRequest { source, locale, time_zone } = value;
         Self {
             source,
-            submitted_at,
+            submitted_at: Utc::now(), // サーバー受信時刻を採用し、クライアント偽造を防ぐ
             locale,
             time_zone,
         }
@@ -372,11 +366,7 @@ pub struct CancelDesignRequestResponse {
 
 impl From<CancelInfo> for CancelDesignRequestResponse {
     fn from(value: CancelInfo) -> Self {
-        let CancelInfo {
-            design_request_id,
-            status,
-            cancelled_at,
-        } = value;
+        let CancelInfo { design_request_id, status, cancelled_at, .. } = value;
         Self {
             id: design_request_id,
             status: status.as_ref().to_string(),
@@ -451,19 +441,20 @@ pub struct MetadataResponse {
 
 impl From<DesignRequest> for DesignRequestResponse {
     fn from(value: DesignRequest) -> Self {
-        // private フィールドには getter 経由でアクセスする (High 3)
-        // フィールドを move する前に getter の値を取得しておく
+        // private フィールドへはすべて move 前に getter 経由で取得する
         let assignee_user_id = value.assignee_user_id().map(|id| id.clone().into_inner());
         let status = value.status().as_ref().to_string();
         let cancel_reason = value.cancel_reason().map(ToString::to_string);
         let cancelled_at = value.cancelled_at();
+        let attachments = value.attachments().iter().cloned().map(Into::into).collect();
+        let deliverables = value.deliverables().iter().cloned().map(Into::into).collect();
 
         Self {
             design_request_id: value.id,
             requester: value.requester.into(),
             design: value.design.into(),
-            attachments: value.attachments.into_iter().map(Into::into).collect(),
-            deliverables: value.deliverables.into_iter().map(Into::into).collect(),
+            attachments,
+            deliverables,
             metadata: value.metadata.into(),
             assignee_user_id,
             status,

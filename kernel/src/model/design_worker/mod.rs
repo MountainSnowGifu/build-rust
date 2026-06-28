@@ -35,6 +35,23 @@ impl fmt::Display for DesignWorkerId {
     }
 }
 
+/// 設計担当者のロール
+#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumString)]
+pub enum DesignWorkerRole {
+    #[strum(serialize = "DESIGN_WORKER")]
+    DesignWorker,
+    #[strum(serialize = "LEAD_DESIGNER")]
+    LeadDesigner,
+    #[strum(serialize = "SENIOR_DESIGNER")]
+    SeniorDesigner,
+}
+
+impl fmt::Display for DesignWorkerRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_ref())
+    }
+}
+
 /// 担当者の稼働状態
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumString)]
 pub enum WorkerAvailability {
@@ -58,7 +75,7 @@ pub struct DesignWorker {
     pub employee_id: EmployeeId,
     pub name: PersonName,
     pub department: Department,
-    pub role: String,
+    pub role: DesignWorkerRole,
     pub active: bool,
     pub availability: WorkerAvailability,
     pub assigned_request_count: i64,

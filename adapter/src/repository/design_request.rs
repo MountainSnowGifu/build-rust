@@ -11,12 +11,13 @@ use crate::database::model::design_request::{
 use crate::database::sqlite_uuid::SqliteUuid;
 use kernel::model::{
     design_request::{
-        Attachment, AttachmentContent, Deliverable, DesignRequest, DesignRequestStatus,
+        Attachment, AttachmentContent, CancelInfo, Deliverable, DesignRequest, DesignRequestStatus,
         FileSize, PersonName, WorkStatus,
         command::{
             CreateDesignRequest, DeleteDeliverable, SaveDeliverable, UpdateAssignee, UpdateWork,
         },
     },
+    design_worker::DesignWorkerId,
     id::{DeliverableId, DesignRequestId, FileId, UserId},
 };
 use kernel::repository::design_request::DesignRequestRepository;
@@ -315,20 +316,21 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
         Ok(Some(row.into_design_request(attachments, deliverables)?))
     }
 
-    /// 担当者を更新する。設計担当者カウントの更新はアプリケーション層が担う (Critical 1)
     async fn update_assignee(&self, event: UpdateAssignee) -> AppResult<()> {
         let UpdateAssignee {
             design_request_id,
             assignee_user_id,
+            previous_assignee_user_id,
         } = event;
 
         let assignee_user_id_str = assignee_user_id.as_str();
+        let mut tx = self.db.begin().await?;
 
         let worker_exists: bool = sqlx::query_scalar!(
             r#"SELECT EXISTS(SELECT 1 FROM design_workers WHERE user_id = ?) AS "exists: bool""#,
             assignee_user_id_str
         )
-        .fetch_one(self.db.inner_ref())
+        .fetch_one(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?
         .unwrap_or(false);
@@ -341,34 +343,60 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
 
         let design_request_id_value = SqliteUuid(design_request_id.raw());
         sqlx::query!(
-            r#"
-                UPDATE design_requests
-                SET assignee_user_id = ?
-                WHERE design_request_id = ?
-            "#,
+            r#"UPDATE design_requests SET assignee_user_id = ? WHERE design_request_id = ?"#,
             assignee_user_id_str,
             design_request_id_value
         )
-        .execute(self.db.inner_ref())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
 
+        let assignee_changed = previous_assignee_user_id.as_ref() != Some(&assignee_user_id);
+        if assignee_changed {
+            if let Some(prev) = &previous_assignee_user_id {
+                let prev_str = prev.as_str();
+                sqlx::query!(
+                    r#"UPDATE design_workers SET assigned_request_count = assigned_request_count - 1 WHERE user_id = ?"#,
+                    prev_str
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::SpecificOperationError)?;
+            }
+            sqlx::query!(
+                r#"UPDATE design_workers SET assigned_request_count = assigned_request_count + 1 WHERE user_id = ?"#,
+                assignee_user_id_str
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::SpecificOperationError)?;
+        }
+
+        tx.commit().await.map_err(AppError::TransactionError)?;
         Ok(())
     }
 
-    /// 作業状態を更新する。設計担当者カウントの更新はアプリケーション層が担う (Critical 1)
+    /// 作業状態を更新する。Completed への遷移を検出した場合は同一 TX で担当者カウントを減算する。
     async fn update_work(&self, event: UpdateWork) -> AppResult<WorkStatus> {
-        let UpdateWork {
-            design_request_id,
-            status,
-            progress_percent,
-            note,
-        } = event;
+        let UpdateWork { design_request_id, status, progress_percent, note } = event;
 
         let status_str = status.as_ref();
         let progress_percent_value = progress_percent.value();
         let design_request_id_value = SqliteUuid(design_request_id.raw());
 
+        let mut tx = self.db.begin().await?;
+
+        // Completed 遷移検出のために現在の status と assignee を事前取得する
+        let prev = sqlx::query!(
+            r#"SELECT status, assignee_user_id FROM design_requests WHERE design_request_id = ?"#,
+            design_request_id_value
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::SpecificOperationError)?
+        .ok_or(AppError::EntityNotFound("specified design request not found".into()))?;
+
+        let design_request_id_value = SqliteUuid(design_request_id.raw());
         let updated_at = sqlx::query_scalar!(
             r#"
                 UPDATE design_requests
@@ -376,28 +404,31 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
                 WHERE design_request_id = ?
                 RETURNING updated_at AS "updated_at: chrono::DateTime<chrono::Utc>"
             "#,
-            status_str,
-            progress_percent_value,
-            note,
-            design_request_id_value
+            status_str, progress_percent_value, note, design_request_id_value
         )
-        .fetch_optional(self.db.inner_ref())
+        .fetch_one(&mut *tx)
         .await
-        .map_err(AppError::SpecificOperationError)?
-        .ok_or(AppError::EntityNotFound(
-            "specified design request not found".into(),
-        ))?;
+        .map_err(AppError::SpecificOperationError)?;
 
-        Ok(WorkStatus {
-            design_request_id,
-            status,
-            progress_percent,
-            note,
-            updated_at,
-        })
+        let became_completed =
+            status == DesignRequestStatus::Completed && prev.status != status_str;
+        if became_completed {
+            if let Some(assignee) = prev.assignee_user_id {
+                sqlx::query!(
+                    r#"UPDATE design_workers SET assigned_request_count = assigned_request_count - 1 WHERE user_id = ?"#,
+                    assignee
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::SpecificOperationError)?;
+            }
+        }
+
+        tx.commit().await.map_err(AppError::TransactionError)?;
+        Ok(WorkStatus { design_request_id, status, progress_percent, note, updated_at })
     }
 
-    /// 成果物を DB に保存する。ファイルI/Oはアプリケーション層で実施済み (High 5, Critical 2)
+    /// 成果物を DB に保存する。INSERT と worker 名取得を同一トランザクションで実行する。
     async fn save_deliverable(&self, event: SaveDeliverable) -> AppResult<Deliverable> {
         let SaveDeliverable {
             deliverable_id,
@@ -412,6 +443,8 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
         let deliverable_id_value = SqliteUuid(deliverable_id.raw());
         let design_request_id_value = SqliteUuid(design_request_id.raw());
         let assignee_user_id_str = assignee_user_id.as_str();
+
+        let mut tx = self.db.begin().await?;
 
         let uploaded_at = sqlx::query_scalar!(
             r#"
@@ -435,7 +468,7 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
             storage_key,
             assignee_user_id_str,
         )
-        .fetch_one(self.db.inner_ref())
+        .fetch_one(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
 
@@ -443,9 +476,11 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
             r#"SELECT name FROM design_workers WHERE user_id = ?"#,
             assignee_user_id_str
         )
-        .fetch_one(self.db.inner_ref())
+        .fetch_one(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
+
+        tx.commit().await.map_err(AppError::TransactionError)?;
 
         Ok(Deliverable {
             id: deliverable_id,
@@ -500,46 +535,68 @@ impl DesignRequestRepository for DesignRequestRepositoryImpl {
         Ok(Some(storage_key))
     }
 
-    /// キャンセル情報を DB に保存する。ドメインロジック (cancel()) はアプリケーション層の責務 (Critical 2)
     async fn save_cancel(
         &self,
-        design_request_id: DesignRequestId,
-        reason: String,
-        status: DesignRequestStatus,
-        cancelled_at: DateTime<Utc>,
+        cancel_info: CancelInfo,
+        assignee_to_decrement: Option<DesignWorkerId>,
     ) -> AppResult<()> {
+        let CancelInfo { design_request_id, cancel_reason, status, cancelled_at } = cancel_info;
         let design_request_id_value = SqliteUuid(design_request_id.raw());
         let status_str = status.as_ref();
 
+        let mut tx = self.db.begin().await?;
+
         sqlx::query!(
-            r#"
-                UPDATE design_requests
-                SET status = ?, cancel_reason = ?, cancelled_at = ?
-                WHERE design_request_id = ?
-            "#,
-            status_str,
-            reason,
-            cancelled_at,
-            design_request_id_value
+            r#"UPDATE design_requests SET status = ?, cancel_reason = ?, cancelled_at = ? WHERE design_request_id = ?"#,
+            status_str, cancel_reason, cancelled_at, design_request_id_value
         )
-        .execute(self.db.inner_ref())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
 
+        if let Some(assignee) = assignee_to_decrement {
+            let assignee_str = assignee.as_str();
+            sqlx::query!(
+                r#"UPDATE design_workers SET assigned_request_count = assigned_request_count - 1 WHERE user_id = ?"#,
+                assignee_str
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::SpecificOperationError)?;
+        }
+
+        tx.commit().await.map_err(AppError::TransactionError)?;
         Ok(())
     }
 
-    /// 設計依頼を DB から削除する。削除可能性検証はアプリケーション層の責務 (Critical 2)
-    async fn delete(&self, design_request_id: DesignRequestId) -> AppResult<()> {
+    async fn delete(
+        &self,
+        design_request_id: DesignRequestId,
+        assignee_to_decrement: Option<DesignWorkerId>,
+    ) -> AppResult<()> {
         let design_request_id_value = SqliteUuid(design_request_id.raw());
+        let mut tx = self.db.begin().await?;
+
         sqlx::query!(
             r#"DELETE FROM design_requests WHERE design_request_id = ?"#,
             design_request_id_value
         )
-        .execute(self.db.inner_ref())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::SpecificOperationError)?;
 
+        if let Some(assignee) = assignee_to_decrement {
+            let assignee_str = assignee.as_str();
+            sqlx::query!(
+                r#"UPDATE design_workers SET assigned_request_count = assigned_request_count - 1 WHERE user_id = ?"#,
+                assignee_str
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::SpecificOperationError)?;
+        }
+
+        tx.commit().await.map_err(AppError::TransactionError)?;
         Ok(())
     }
 
@@ -695,10 +752,10 @@ impl DesignRequestRepositoryImpl {
                     d.size_bytes,
                     d.storage_key,
                     d.uploaded_by_user_id,
-                    w.name AS uploaded_by_name,
+                    COALESCE(w.name, '(deleted)') AS "uploaded_by_name!: String",
                     d.uploaded_at AS "uploaded_at: chrono::DateTime<chrono::Utc>"
                 FROM design_request_deliverables AS d
-                JOIN design_workers AS w ON w.user_id = d.uploaded_by_user_id
+                LEFT JOIN design_workers AS w ON w.user_id = d.uploaded_by_user_id
                 ORDER BY d.design_request_id, d.uploaded_at ASC
             "#,
         )
@@ -729,7 +786,7 @@ impl DesignRequestRepositoryImpl {
                     d.size_bytes,
                     d.storage_key,
                     d.uploaded_by_user_id,
-                    w.name AS uploaded_by_name,
+                    COALESCE(w.name, '(deleted)') AS "uploaded_by_name!: String",
                     d.uploaded_at AS "uploaded_at: chrono::DateTime<chrono::Utc>"
                 FROM design_request_deliverables AS d
                 JOIN design_workers AS w ON w.user_id = d.uploaded_by_user_id
@@ -768,7 +825,7 @@ impl DesignRequestRepositoryImpl {
                     d.size_bytes,
                     d.storage_key,
                     d.uploaded_by_user_id,
-                    w.name AS uploaded_by_name,
+                    COALESCE(w.name, '(deleted)') AS "uploaded_by_name!: String",
                     d.uploaded_at AS "uploaded_at: chrono::DateTime<chrono::Utc>"
                 FROM design_request_deliverables AS d
                 JOIN design_workers AS w ON w.user_id = d.uploaded_by_user_id
